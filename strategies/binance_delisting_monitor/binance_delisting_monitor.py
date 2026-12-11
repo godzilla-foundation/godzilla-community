@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+from logging.handlers import RotatingFileHandler
 import os
 import re
 import sys
@@ -39,10 +40,13 @@ API_HOSTS = (
     "https://www.binance.info",
 )
 
+# 这个名字容易误导：catalog/list/query 实际上要求 catalogId，返回的是该
+# 分区的文章列表；不带 catalogId 的分区发现应使用 article/list/query。
 CATALOG_PATH = "/bapi/composite/v1/public/cms/article/catalog/list/query"
 ARTICLE_PATHS = (
     "/bapi/composite/v1/public/cms/article/list/query",
     "/bapi/apex/v1/public/apex/cms/article/list/query",
+    CATALOG_PATH,
 )
 ARTICLE_URL = "https://www.binance.com/{lang}/support/announcement/{code}"
 
@@ -206,10 +210,18 @@ class BinanceAnnouncements:
 
     def catalogs(self) -> dict[int, str]:
         """列出全部公告分区，失败时退回硬编码列表。"""
-        try:
-            data = self._get(CATALOG_PATH, {"type": 1, "pageNo": 1, "pageSize": 50})
-        except Exception as exc:  # noqa: BLE001
-            LOG.warning("获取分区列表失败（%s），改用内置列表", exc)
+        data: dict[str, Any] = {}
+        last_err: Exception | None = None
+        params = {"type": 1, "pageNo": 1, "pageSize": 50}
+        for path in ARTICLE_PATHS:
+            try:
+                data = self._get(path, params)
+                break
+            except Exception as exc:  # noqa: BLE001 - 多套路径互为备份
+                last_err = exc
+                LOG.debug("分区发现路径 %s 失败: %s", path, exc)
+        else:
+            LOG.warning("获取分区列表失败（%s），改用内置列表", last_err)
             return dict(FALLBACK_CATALOGS)
 
         found: dict[int, str] = {}
@@ -241,13 +253,19 @@ class BinanceAnnouncements:
                 try:
                     data = self._get(path, params)
                     break
-                except Exception as exc:  # noqa: BLE001 - 两套路径互为备份
+                except Exception as exc:  # noqa: BLE001 - 多套路径互为备份
                     LOG.debug("路径 %s 失败: %s", path, exc)
             else:
                 LOG.warning("分区 %s 第 %s 页抓取失败，跳过", catalog_id, page)
                 break
 
-            batch = data.get("articles") or []
+            # Binance 的两个接口版本返回结构并不一致：有的是
+            # data.articles，有的是 data.catalogs[*].articles。
+            batch = list(data.get("articles") or [])
+            if not batch:
+                for catalog in data.get("catalogs") or []:
+                    if catalog.get("catalogId") in (None, catalog_id):
+                        batch.extend(catalog.get("articles") or [])
             out.extend(batch)
             if len(batch) < page_size:
                 break
@@ -382,6 +400,16 @@ def push_webhook(url: str, text: str, timeout: float = 15.0) -> None:
 
     resp = requests.post(url, json=payload, timeout=timeout)
     resp.raise_for_status()
+    if "open.feishu.cn" in url or "larksuite.com" in url:
+        body = resp.json()
+        if not isinstance(body, dict):
+            raise RuntimeError("Lark/飞书返回了无效回执")
+        codes = [body[key] for key in ("code", "StatusCode") if key in body]
+        if not codes or any(code != 0 for code in codes):
+            raise RuntimeError(
+                f"Lark/飞书拒收消息: code={codes}, "
+                f"msg={body.get('msg') or body.get('StatusMessage') or '未知错误'}"
+            )
     LOG.info("已推送到 webhook (%s)", resp.status_code)
 
 
@@ -407,6 +435,11 @@ def run_once(args: argparse.Namespace) -> int:
     seen: dict[str, Any] = state["seen"]
 
     new = hits if args.all else [a for a in hits if a.code not in seen]
+    webhook = args.webhook or os.environ.get("BINANCE_WEBHOOK_URL")
+    pending: dict[str, Any] = state.setdefault("pending", {})
+    if webhook:
+        for a in new:
+            pending[a.code] = a.to_dict()
 
     now = datetime.now(timezone.utc).isoformat()
     for a in hits:
@@ -415,7 +448,7 @@ def run_once(args: argparse.Namespace) -> int:
         state["last_run"] = now
         save_state(state_path, state)
 
-    if not new:
+    if not new and not (webhook and pending):
         if args.json:
             print(json.dumps([], ensure_ascii=False))
         else:
@@ -424,7 +457,7 @@ def run_once(args: argparse.Namespace) -> int:
 
     if args.json:
         print(json.dumps([a.to_dict() for a in new], ensure_ascii=False, indent=2))
-    else:
+    elif new:
         print(format_text(new))
 
     if args.out:
@@ -434,12 +467,20 @@ def run_once(args: argparse.Namespace) -> int:
             for a in new:
                 fh.write(json.dumps(a.to_dict(), ensure_ascii=False) + "\n")
 
-    webhook = args.webhook or os.environ.get("BINANCE_WEBHOOK_URL")
     if webhook and not args.dry_run:
+        # 保存完整公告；即使下次已不在列表页，也能补发。
+        notifications = [
+            Announcement(**{key: item[key] for key in Announcement.__dataclass_fields__})
+            for item in pending.values()
+        ]
         try:
-            push_webhook(webhook, format_text(new))
+            push_webhook(webhook, format_text(notifications))
         except Exception as exc:  # noqa: BLE001 - 推送失败不应让抓取结果丢失
-            LOG.error("webhook 推送失败: %s", exc)
+            LOG.error("webhook 推送失败，保留 %s 条待下次重试: %s", len(pending), exc)
+            return 1
+        pending.clear()
+        state["last_push"] = datetime.now(timezone.utc).isoformat()
+        save_state(state_path, state)
 
     return 0
 
@@ -451,7 +492,9 @@ def selftest(args: argparse.Namespace) -> int:
 
     ok = False
     for host in API_HOSTS:
-        url = f"{host}{CATALOG_PATH}"
+        # article/list/query 不带 catalogId 时返回分区及各分区文章，适合同时
+        # 验证连通性和响应结构；catalog/list/query 缺 catalogId 会返回 400。
+        url = f"{host}{ARTICLE_PATHS[0]}"
         try:
             resp = requests.get(
                 url,
@@ -463,7 +506,8 @@ def selftest(args: argparse.Namespace) -> int:
             body = resp.json() if resp.headers.get("content-type", "").startswith("application/json") else {}
             catalogs = ((body.get("data") or {}).get("catalogs") or [])
             print(f"  ✅ {host}  HTTP {resp.status_code}  分区数 {len(catalogs)}")
-            ok = ok or resp.status_code == 200
+            structure_ok = bool(catalogs)
+            ok = ok or (resp.status_code == 200 and structure_ok)
         except Exception as exc:  # noqa: BLE001
             print(f"  ❌ {host}  {type(exc).__name__}: {exc}")
 
@@ -502,17 +546,23 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--dry-run", action="store_true", help="不写状态、不推送")
     p.add_argument("--json", action="store_true", help="JSON 输出")
     p.add_argument("--selftest", action="store_true", help="只检查接口连通性")
+    p.add_argument("--log-file", default=str(default_state.parent / "monitor.log"),
+                   help="运行日志路径（默认 state/monitor.log）")
     p.add_argument("-v", "--verbose", action="store_true")
     return p
 
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    log_path = Path(args.log_file).expanduser()
+    log_path.parent.mkdir(parents=True, exist_ok=True)
     logging.basicConfig(
         level=logging.DEBUG if args.verbose else logging.INFO,
         format="%(asctime)s %(levelname)-7s %(message)s",
         datefmt="%Y-%m-%d %H:%M:%S",
-        stream=sys.stderr,
+        handlers=[logging.StreamHandler(sys.stderr),
+                  RotatingFileHandler(log_path, maxBytes=5 * 1024 * 1024,
+                                      backupCount=3, encoding="utf-8")],
     )
 
     if args.selftest:
