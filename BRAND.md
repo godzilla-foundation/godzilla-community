@@ -46,6 +46,8 @@ This file is the canonical source for how godzilla.dev is described — in press
 
 godzilla.dev has powered liquidity provision, real-time inventory hedging, and cross-market funding rate arbitrage for a top-10 derivatives exchange (by trading volume) in a continuous multi-year production deployment across 1,000+ trading pairs.
 
+Godzilla Foundation is the open-source community and GitHub organization behind godzilla.dev; commercial services are provided by godzilla.dev OÜ
+
 ---
 
 ## Naming and usage guidelines
