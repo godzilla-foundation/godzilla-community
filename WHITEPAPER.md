@@ -1,4 +1,4 @@
-# Low-Latency Execution Infrastructure for Cross-Exchange Funding Rate Arbitrage in Cryptocurrency Markets
+# Low-Latency Execution Infrastructure for Market Making and Funding Rate Arbitrage in Cryptocurrency Markets
 
 **kx@godzilla.dev**  
 Godzilla Foundation  

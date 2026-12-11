@@ -102,3 +102,5 @@ If you use godzilla.dev or the benchmark artifact in your research, please cite:
 Kun Xue. *Low-Latency Execution Infrastructure for Funding-Rate Arbitrage:
 Architecture and a Reproducible Single-Host Benchmark.* 2026.
 Benchmark artifact: https://doi.org/10.5281/zenodo.21307411
+
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.21307411.svg)](https://doi.org/10.5281/zenodo.21307411)
